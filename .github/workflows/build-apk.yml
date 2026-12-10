@@ -1,0 +1,219 @@
+name: Build Single-File ATT Inventory APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Create project files & ATT Inventory web app
+        run: |
+          mkdir -p www
+          cat << 'EOF' > package.json
+          {
+            "name": "att-vaccine-inventory",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^6.0.0",
+              "@capacitor/cli": "^6.0.0",
+              "@capacitor/core": "^6.0.0"
+            }
+          }
+          EOF
+
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "my.klinik.attinventory",
+            "appName": "Inventori Vaksin ATT",
+            "webDir": "www",
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          EOF
+
+          cat << 'EOF' > www/index.html
+          <!DOCTYPE html>
+          <html lang="ms">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>Inventori Vaksin ATT</title>
+            <style>
+              body { font-family: system-ui, sans-serif; margin: 0; background: #f1f5f9; color: #0f172a; }
+              header { background: #0f766e; color: #fff; padding: 16px; font-weight: 700; font-size: 18px; }
+              .container { padding: 16px; max-width: 600px; margin: auto; }
+              .card { background: #fff; border-radius: 12px; padding: 16px; margin-bottom: 14px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+              label { display: block; font-size: 13px; font-weight: 600; margin-top: 10px; margin-bottom: 4px; }
+              input, select, button { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 15px; box-sizing: border-box; }
+              button { background: #0f766e; color: #fff; border: none; font-weight: 700; margin-top: 14px; cursor: pointer; }
+              .stats { display: flex; justify-content: space-between; font-weight: 700; font-size: 16px; }
+              table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+              th, td { border-bottom: 1px solid #e2e8f0; padding: 8px 4px; text-align: left; }
+            </style>
+          </head>
+          <body>
+            <header>Inventori Vaksin ATT</header>
+            <div class="container">
+              <div class="card stats">
+                <span>Baki Semasa: <span id="balance">0</span> dos</span>
+                <span>Rekod: <span id="count">0</span></span>
+              </div>
+
+              <div class="card">
+                <label>URL Google Apps Script (Web App)</label>
+                <input id="sheetUrl" type="url" placeholder="https://script.google.com/macros/s/.../exec" />
+                <button type="button" onclick="saveUrl()">Simpan Pautan Google Sheet</button>
+              </div>
+
+              <div class="card">
+                <label>Jenis Transaksi</label>
+                <select id="type">
+                  <option value="STOCK_IN">Stok Masuk</option>
+                  <option value="STOCK_OUT">Stok Keluar</option>
+                  <option value="STOCK_TAKE">Stock Take (Baki Fizikal)</option>
+                </select>
+
+                <label>No. Batch</label>
+                <input id="batch" type="text" placeholder="Contoh: ATT-2026-01" />
+
+                <label>Kuantiti (Dos)</label>
+                <input id="qty" type="number" min="0" placeholder="0" />
+
+                <label>Catatan / Staf</label>
+                <input id="note" type="text" placeholder="Nama staf atau catatan" />
+
+                <button type="button" onclick="submitTx()">Hantar & Simpan Rekod</button>
+              </div>
+
+              <div class="card">
+                <strong>Sejarah Transaksi</strong>
+                <table>
+                  <thead>
+                    <tr><th>Masa</th><th>Jenis</th><th>Batch</th><th>Qty</th></tr>
+                  </thead>
+                  <tbody id="logs"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <script>
+              const KEY_LOGS = 'att_tx_logs_v1';
+              const KEY_URL = 'att_sheet_url_v1';
+
+              document.getElementById('sheetUrl').value = localStorage.getItem(KEY_URL) || '';
+
+              function saveUrl() {
+                localStorage.setItem(KEY_URL, document.getElementById('sheetUrl').value.trim());
+                alert('Pautan Google Sheet disimpan.');
+              }
+
+              function getLogs() {
+                return JSON.parse(localStorage.getItem(KEY_LOGS) || '[]');
+              }
+
+              function calcBalance(logs) {
+                let bal = 0;
+                for (let i = logs.length - 1; i >= 0; i--) {
+                  const item = logs[i];
+                  const q = Number(item.qty) || 0;
+                  if (item.type === 'STOCK_IN') bal += q;
+                  else if (item.type === 'STOCK_OUT') bal = Math.max(0, bal - q);
+                  else if (item.type === 'STOCK_TAKE') bal = q;
+                }
+                return bal;
+              }
+
+              function render() {
+                const logs = getLogs();
+                document.getElementById('balance').textContent = calcBalance(logs);
+                document.getElementById('count').textContent = logs.length;
+                const tbody = document.getElementById('logs');
+                tbody.innerHTML = logs.slice(0, 20).map(r =>
+                  `<tr><td>${r.time}</td><td>${r.type}</td><td>${r.batch || '-'}</td><td>${r.qty}</td></tr>`
+                ).join('');
+              }
+
+              async function submitTx() {
+                const type = document.getElementById('type').value;
+                const batch = document.getElementById('batch').value.trim();
+                const qty = Number(document.getElementById('qty').value);
+                const note = document.getElementById('note').value.trim();
+
+                if (Number.isNaN(qty) || qty < 0) {
+                  alert('Sila masukkan kuantiti yang sah.');
+                  return;
+                }
+
+                const entry = {
+                  time: new Date().toLocaleString('ms-MY'),
+                  type,
+                  batch,
+                  qty,
+                  note
+                };
+
+                const logs = getLogs();
+                logs.unshift(entry);
+                localStorage.setItem(KEY_LOGS, JSON.stringify(logs));
+                render();
+
+                const url = localStorage.getItem(KEY_URL);
+                if (url) {
+                  try {
+                    await fetch(url, {
+                      method: 'POST',
+                      mode: 'no-cors',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify(entry)
+                    });
+                  } catch (e) {}
+                }
+
+                document.getElementById('qty').value = '';
+                document.getElementById('note').value = '';
+                alert('Rekod berjaya disimpan.');
+              }
+
+              render();
+            </script>
+          </body>
+          </html>
+          EOF
+
+      - name: Install Capacitor & build Android project
+        run: |
+          npm install
+          npx cap add android
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Inventori-Vaksin-ATT-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
